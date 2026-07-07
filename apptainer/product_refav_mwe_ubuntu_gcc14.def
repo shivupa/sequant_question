@@ -1,0 +1,110 @@
+Bootstrap: docker
+From: ubuntu:24.04
+
+# Companion to product_refav_mwe.def (Arch / gcc 16), built to see how the
+# SeQuant product-form ref_av MWE behaves on a DIFFERENT toolchain:
+# Ubuntu 24.04 (noble) with gcc/g++ 14 and the distro's Boost 1.83.
+#
+# Whether the gcc-16 libstdc++ assertion also fires here is exactly the
+# question this image answers -- see %test / the %help notes for the observed
+# outcome. The MWE's own signal handler turns both SIGSEGV and SIGABRT into
+# exit code 139, so an abort and a raw segfault both surface as rc 139.
+#
+# Pins:
+#   * ubuntu:24.04 base (cmake 3.28 -- exactly SeQuant's minimum; Boost 1.83
+#     -- above SeQuant's oldest-supported 1.81).
+#   * SEQUANT_GIT_TAG pins SeQuant to the same commit as the Arch image
+#     (97dd0c62, master @ 2026-07-06).
+#
+# Build:  apptainer build product_refav_mwe_ubuntu_gcc14.sif \
+#             product_refav_mwe_ubuntu_gcc14.def
+# Run:    ./product_refav_mwe_ubuntu_gcc14.sif              # H1 case
+#         ./product_refav_mwe_ubuntu_gcc14.sif --control-h2 # H2 case
+
+%files
+    ../product_refav_mwe.cpp /opt/src/product_refav_mwe.cpp
+    ../CMakeLists.txt         /opt/src/CMakeLists.txt
+
+%post
+    set -eux
+
+    SEQUANT_GIT_TAG=97dd0c62ee1c2959b59a6d2122ee654a011d9950
+    export DEBIAN_FRONTEND=noninteractive
+
+    # --- Minimal build dependencies ------------------------------------------
+    #   gcc-14/g++-14   : the requested toolchain
+    #   cmake/make/git  : build the MWE (range-v3 + libperm are FetchContent)
+    #   libboost-all-dev: SeQuant links modularized Boost from the system
+    #   libeigen3-dev   : satisfies FindOrFetchEigen without a network fetch
+    #   ca-certificates : https for the SeQuant/range-v3/libperm git fetches
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        gcc-14 g++-14 cmake make git ca-certificates \
+        libboost-all-dev libeigen3-dev
+
+    gcc-14 --version
+    cmake --version
+
+    # --- Build the reproducer (gcc-14 explicitly, only our target) -----------
+    cmake -S /opt/src -B /opt/build \
+        -DCMAKE_C_COMPILER=gcc-14 \
+        -DCMAKE_CXX_COMPILER=g++-14 \
+        -DSEQUANT_GIT_TAG="${SEQUANT_GIT_TAG}"
+    cmake --build /opt/build --target product_refav_mwe -j"$(nproc)"
+
+    install -Dm755 /opt/build/product_refav_mwe /opt/product_refav_mwe
+
+    # --- Slim to just the binary's runtime deps ------------------------------
+    # Mark the packages that own the binary's shared libraries as manually
+    # installed so `apt-get autoremove` below keeps them, then purge the whole
+    # build/dev toolchain. (libc6/libstdc++6/libgcc-s1 are base packages and
+    # stay regardless.)
+    runtime_libs=$(ldd /opt/product_refav_mwe | awk '/=> \//{print $3}')
+    runtime_pkgs=$(dpkg -S ${runtime_libs} 2>/dev/null | cut -d: -f1 | sort -u)
+    apt-mark manual ${runtime_pkgs} || true
+
+    rm -rf /opt/build /opt/src
+    apt-get purge -y \
+        gcc-14 g++-14 cmake make git \
+        libboost-all-dev libeigen3-dev || true
+    apt-get autoremove --purge -y || true
+    apt-get clean
+    rm -rf /var/lib/apt/lists/* /root/.cache /tmp/sequant* || true
+
+%test
+    # Observe (do not assert) how the MWE behaves on this toolchain.
+    /opt/product_refav_mwe >/tmp/out.log 2>&1 || rc=$?
+    rc=${rc:-0}
+    echo "product_refav_mwe (H1) exited with rc=${rc}"
+    if grep -q "unique_ptr.h" /tmp/out.log; then
+        echo "OBSERVED: same libstdc++ unique_ptr assertion as the gcc-16 image"
+    elif [ "${rc}" -eq 139 ]; then
+        echo "OBSERVED: crashed (rc 139) without the assertion text"
+    elif [ "${rc}" -eq 0 ]; then
+        echo "OBSERVED: completed cleanly (bug does NOT reproduce here)"
+    else
+        echo "OBSERVED: exited rc=${rc}; see output above"
+    fi
+    tail -n 4 /tmp/out.log || true
+    # Only fail the build if the binary could not run at all.
+    grep -q "SeQuant product-form ref_av MWE" /tmp/out.log
+
+%runscript
+    exec /opt/product_refav_mwe "$@"
+
+%labels
+    Description  SeQuant product-form ref_av MWE on Ubuntu 24.04 / gcc 14
+    Base         ubuntu:24.04 (gcc-14, Boost 1.83)
+    SeQuant      97dd0c62 (master @ 2026-07-06)
+
+%help
+    Runs the SeQuant product-form ref_av MWE built with gcc-14 on Ubuntu 24.04,
+    as a cross-toolchain comparison against the Arch / gcc-16 image
+    (product_refav_mwe.def), where it aborts on a libstdc++ unique_ptr
+    assertion.
+
+      Run (H1 case):     ./product_refav_mwe_ubuntu_gcc14.sif
+      Run (H2 case):     ./product_refav_mwe_ubuntu_gcc14.sif --control-h2
+
+    See the build-time %test output for the observed behaviour on this
+    toolchain.

@@ -1,0 +1,98 @@
+Bootstrap: docker
+From: ubuntu:26.04
+
+# Third toolchain for the SeQuant product-form ref_av MWE: Ubuntu 26.04
+# (resolute) with gcc/g++ 16 and the distro's Boost 1.90. Tests whether the
+# gcc-16 abort seen on Arch is really compiler-driven (reproduces here too) or
+# somehow Arch-specific (would run clean like the gcc-14 image).
+#
+# The MWE's signal handler turns SIGSEGV and SIGABRT into exit code 139, so an
+# abort and a raw segfault both surface as rc 139.
+#
+# Pins:
+#   * ubuntu:26.04 base -> gcc-16 (16-20260322 snapshot), cmake 4.2, Boost 1.90.
+#   * SEQUANT_GIT_TAG pins SeQuant to the same commit as the other images
+#     (97dd0c62, master @ 2026-07-06).
+#
+# Build:  apptainer build product_refav_mwe_ubuntu_gcc16.sif \
+#             product_refav_mwe_ubuntu_gcc16.def
+# Run:    ./product_refav_mwe_ubuntu_gcc16.sif              # H1 case
+#         ./product_refav_mwe_ubuntu_gcc16.sif --control-h2 # H2 case
+
+%files
+    ../product_refav_mwe.cpp /opt/src/product_refav_mwe.cpp
+    ../CMakeLists.txt         /opt/src/CMakeLists.txt
+
+%post
+    set -eux
+
+    SEQUANT_GIT_TAG=97dd0c62ee1c2959b59a6d2122ee654a011d9950
+    export DEBIAN_FRONTEND=noninteractive
+
+    # --- Minimal build dependencies ------------------------------------------
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        gcc-16 g++-16 cmake make git ca-certificates \
+        libboost-all-dev libeigen3-dev
+
+    gcc-16 --version
+    cmake --version
+
+    # --- Build the reproducer (gcc-16 explicitly, only our target) -----------
+    cmake -S /opt/src -B /opt/build \
+        -DCMAKE_C_COMPILER=gcc-16 \
+        -DCMAKE_CXX_COMPILER=g++-16 \
+        -DSEQUANT_GIT_TAG="${SEQUANT_GIT_TAG}"
+    cmake --build /opt/build --target product_refav_mwe -j"$(nproc)"
+
+    install -Dm755 /opt/build/product_refav_mwe /opt/product_refav_mwe
+
+    # --- Slim to just the binary's runtime deps ------------------------------
+    # Mark the packages owning the binary's shared libraries as manually
+    # installed so `apt-get autoremove` keeps them, then purge the toolchain.
+    runtime_libs=$(ldd /opt/product_refav_mwe | awk '/=> \//{print $3}')
+    runtime_pkgs=$(dpkg -S ${runtime_libs} 2>/dev/null | cut -d: -f1 | sort -u)
+    apt-mark manual ${runtime_pkgs} || true
+
+    rm -rf /opt/build /opt/src
+    apt-get purge -y \
+        gcc-16 g++-16 cmake make git \
+        libboost-all-dev libeigen3-dev || true
+    apt-get autoremove --purge -y || true
+    apt-get clean
+    rm -rf /var/lib/apt/lists/* /root/.cache /tmp/sequant* || true
+
+%test
+    # Observe (do not assert) how the MWE behaves on this toolchain.
+    /opt/product_refav_mwe >/tmp/out.log 2>&1 || rc=$?
+    rc=${rc:-0}
+    echo "product_refav_mwe (H1) exited with rc=${rc}"
+    if grep -q "unique_ptr.h" /tmp/out.log; then
+        echo "OBSERVED: same libstdc++ unique_ptr assertion as the Arch gcc-16 image"
+    elif [ "${rc}" -eq 139 ]; then
+        echo "OBSERVED: crashed (rc 139) without the assertion text"
+    elif [ "${rc}" -eq 0 ]; then
+        echo "OBSERVED: completed cleanly (bug does NOT reproduce here)"
+    else
+        echo "OBSERVED: exited rc=${rc}; see output above"
+    fi
+    tail -n 4 /tmp/out.log || true
+    grep -q "SeQuant product-form ref_av MWE" /tmp/out.log
+
+%runscript
+    exec /opt/product_refav_mwe "$@"
+
+%labels
+    Description  SeQuant product-form ref_av MWE on Ubuntu 26.04 / gcc 16
+    Base         ubuntu:26.04 (gcc-16, Boost 1.90)
+    SeQuant      97dd0c62 (master @ 2026-07-06)
+
+%help
+    Runs the SeQuant product-form ref_av MWE built with gcc-16 on Ubuntu 26.04,
+    to check whether the abort seen on Arch/gcc-16 is compiler-driven.
+
+      Run (H1 case):     ./product_refav_mwe_ubuntu_gcc16.sif
+      Run (H2 case):     ./product_refav_mwe_ubuntu_gcc16.sif --control-h2
+
+    See the build-time %test output for the observed behaviour on this
+    toolchain.

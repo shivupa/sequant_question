@@ -1,0 +1,110 @@
+Bootstrap: docker
+From: archlinux:latest
+
+# Minimal Arch Linux image that reproduces the SeQuant product-form ref_av
+# abort (libstdc++ unique_ptr assertion in range-v3 any_view) using the exact
+# same toolchain as the host: gcc 16.1.1, boost 1.91.0, libstdc++ 16.
+#
+# Reproducibility knobs (kept identical to the host at time of capture):
+#   * ARCH_ARCHIVE_DATE pins pacman to the Arch Linux Archive snapshot, so
+#     `pacman -Syu` pulls gcc 16.1.1+r346, boost 1.91.0, glibc 2.43, icu 78,
+#     etc. -- byte-identical to the failing host.
+#   * SEQUANT_GIT_TAG pins SeQuant to the commit that was checked out on the
+#     host (97dd0c62, master @ 2026-07-06).
+#
+# Build:  apptainer build product_refav_mwe.sif product_refav_mwe.def
+# Run:    ./product_refav_mwe.sif              # failing case, H1 (aborts, rc 139)
+#         ./product_refav_mwe.sif --control-h2 # "control" case, H2
+# NOTE: on this gcc-16 toolchain BOTH cases hit the same assertion/abort --
+# this matches the host exactly (the --control-h2 label is aspirational).
+
+%files
+    ../product_refav_mwe.cpp /opt/src/product_refav_mwe.cpp
+    ../CMakeLists.txt         /opt/src/CMakeLists.txt
+
+%post
+    set -eux
+
+    ARCH_ARCHIVE_DATE=2026/07/06
+    SEQUANT_GIT_TAG=97dd0c62ee1c2959b59a6d2122ee654a011d9950
+
+    # --- Pin the whole system to the archive snapshot ------------------------
+    printf 'Server=https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' \
+        "${ARCH_ARCHIVE_DATE}" > /etc/pacman.d/mirrorlist
+    # The base image ships a keyring already; just sync + upgrade to the snapshot.
+    pacman -Syu --noconfirm
+
+    # --- Minimal build + runtime dependencies --------------------------------
+    #   gcc/cmake/git/make : build the MWE (range-v3 + libperm are FetchContent)
+    #   boost              : headers + cmake configs (dev package, no deps)
+    #   boost-libs         : versioned runtime .so's SeQuant links against
+    #                        (the `boost` package does NOT pull these in)
+    #   eigen3             : satisfies FindOrFetchEigen without a network fetch
+    pacman -S --noconfirm --needed gcc cmake git make boost boost-libs eigen3
+
+    gcc --version
+    cmake --version
+
+    # --- Build the reproducer ------------------------------------------------
+    cmake -S /opt/src -B /opt/build \
+        -DSEQUANT_GIT_TAG="${SEQUANT_GIT_TAG}"
+    # Build ONLY the reproducer target. The default "all" target also builds
+    # SeQuant's own test/integration executables, which are irrelevant here
+    # (and some fail to compile under gcc 16).
+    cmake --build /opt/build --target product_refav_mwe -j"$(nproc)"
+
+    install -Dm755 /opt/build/product_refav_mwe /opt/product_refav_mwe
+
+    # --- Slim the image down to just what the binary needs at runtime --------
+    # Keep gcc-libs (libstdc++/libgcc), boost-libs, glibc, icu; drop the
+    # build-only toolchain and all sources/objects. Guarded so a failed
+    # removal never fails the build -- worst case the image is a bit larger.
+    # NOTE: do NOT `rm -rf /tmp/*` -- during a --fakeroot build the bundle
+    # rootfs (incl. /.singularity.d metadata) lives under the host /tmp and
+    # apptainer still needs it after %post.
+    rm -rf /opt/build /opt/src
+    pacman -Rn --noconfirm gcc cmake git make boost eigen3 || true
+
+    # Mark the binary's actual runtime libraries as explicitly installed so the
+    # orphan sweep below never removes them. These are pulled in transitively
+    # and NO installed package requires them, so pacman would otherwise treat
+    # them as orphans and delete them -- breaking the binary. (Confirmed via
+    # `ldd product_refav_mwe`: libstdc++/libgcc, boost-libs, icu, glibc.)
+    pacman -D --asexplicit glibc gcc-libs libstdc++ libgcc boost-libs icu || true
+
+    # Remove orphaned build-only dependencies (guile, perl, gc, cppdap, ...),
+    # looping because each removal can expose further orphans.
+    while true; do
+        orphans=$(pacman -Qtdq 2>/dev/null) || break
+        [ -n "${orphans}" ] || break
+        pacman -Rns --noconfirm ${orphans} || break
+    done
+
+    pacman -Scc --noconfirm || true
+    rm -rf /root/.cache /var/cache/pacman/pkg/* || true
+
+%test
+    # Sanity check that the toolchain landed and the reproducer aborts (6).
+    /opt/product_refav_mwe || rc=$?
+    test "${rc:-0}" -eq 139 -o "${rc:-0}" -eq 134 \
+        && echo "OK: reproducer aborted as expected (rc=${rc})" \
+        || { echo "UNEXPECTED: reproducer exited rc=${rc:-0}"; exit 1; }
+
+%runscript
+    exec /opt/product_refav_mwe "$@"
+
+%labels
+    Description  SeQuant product-form ref_av abort reproducer (Arch, gcc 16)
+    Base         archlinux + Arch Linux Archive 2026/07/06
+    SeQuant      97dd0c62 (master @ 2026-07-06)
+
+%help
+    Reproduces the libstdc++ unique_ptr assertion / abort raised by
+    SeQuant's tensor::ref_av on a product-form H1 operator under the
+    SingleProduct (multireference) vacuum, using gcc 16.1.1 on Arch Linux.
+
+      Run (failing case):   ./product_refav_mwe.sif
+      Run (control, H2):    ./product_refav_mwe.sif --control-h2
+
+    On the pinned gcc-16 toolchain both invocations abort with the same
+    assertion (rc 139), reproducing the host behaviour exactly.
